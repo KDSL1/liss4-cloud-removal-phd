@@ -55,7 +55,9 @@ uvicorn liss4_cloud_removal.api:app --reload
 streamlit run src/liss4_cloud_removal/app.py
 ```
 
-## Documentation
+## Documentation & Deliverables
 
+- [Real-Time Google Colab GPU Notebook (`notebooks/LISS4_RealTime_Cloud_Removal_Colab_GPU.ipynb`)](notebooks/LISS4_RealTime_Cloud_Removal_Colab_GPU.ipynb)
+- [Best-in-Class GitHub SOTA Replication Matrix](docs/GITHUB_SOTA_REPLICATION_MATRIX.md)
 - [PhD KPI Framework, Thesis Architecture & MVP Roadmap](docs/PHD_KPIS_AND_MVP_BLUEPRINT.md)
 - [GitHub Setup & Remote Sync Guide](docs/GITHUB_SETUP.md)
