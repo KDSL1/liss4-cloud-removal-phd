@@ -114,6 +114,8 @@ else:
         "datasets.py",
         "figures.py",
         "experiments.py",
+        "sas_attention.py",
+        "train_cli.py",
     ]
     embedded_sources: Dict[str, str] = {}
     for m in module_names:
@@ -270,7 +272,7 @@ with gr.Blocks(title="LISS-IV Real-Time Cloud Removal (Colab GPU)") as demo:
             gt_in = gr.File(label="Optional Clear Ground Truth for Live KPIs (.tif / .png)")
             use_synth = gr.Checkbox(value=False, label="Run Instant Built-In NER LISS-IV Synthetic Sample")
             model_dd = gr.Dropdown(
-                choices=["instant_physics", "glf_cr", "dsen2cr", "diffcr"],
+                choices=["instant_physics", "sas_diffusion", "glf_cr", "dsen2cr", "diffcr"],
                 value="instant_physics",
                 label="Reconstruction Backbone",
             )

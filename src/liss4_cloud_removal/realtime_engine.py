@@ -21,6 +21,7 @@ from liss4_cloud_removal.cloud_detector import DetectionResult, detect_clouds_an
 from liss4_cloud_removal.inference import cosine_window_2d, _tile_starts
 from liss4_cloud_removal.metrics import evaluate_reconstruction, verify_clear_pixel_invariance
 from liss4_cloud_removal.models import PhysicalParameterNetwork, count_parameters_millions
+from liss4_cloud_removal.sas_attention import PhysicsGuidedSASDiffusion
 from liss4_cloud_removal.sota_backbones import (
     DiffCRFastModel,
     DSen2CRNet,
@@ -28,7 +29,7 @@ from liss4_cloud_removal.sota_backbones import (
     InstantPhysicsCloudRemover,
 )
 
-ModelName = Literal["instant_physics", "dsen2cr", "glf_cr", "diffcr"]
+ModelName = Literal["instant_physics", "dsen2cr", "glf_cr", "diffcr", "sas_diffusion"]
 
 
 @dataclass
@@ -165,6 +166,7 @@ class RealTimeCloudRemover:
             "dsen2cr": DSen2CRNet(feature_dim=64, num_blocks=6).to(self.device).eval(),
             "glf_cr": GLFFusionNet(dim=48).to(self.device).eval(),
             "diffcr": DiffCRFastModel(dim=48).to(self.device).eval(),
+            "sas_diffusion": PhysicsGuidedSASDiffusion(dim=32, use_sas=True).to(self.device).eval(),
         }
         self.ppn_helper = PhysicalParameterNetwork(opt_channels=3, sar_channels=2, dim=24).to(self.device).eval()
 
@@ -183,6 +185,10 @@ class RealTimeCloudRemover:
         ddim_steps: int = 10,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         model = self.models[model_name]
+        if isinstance(model, PhysicsGuidedSASDiffusion):
+            return model.predict_with_uncertainty(
+                opt_t, msk_t, aux=sar_t, mc_passes=max(1, min(mc_passes, 4)), ddim_steps=ddim_steps
+            )
         if isinstance(model, DiffCRFastModel):
             ppn_out = self.ppn_helper(opt_t, sar_t)
             return model.sample_ddim(

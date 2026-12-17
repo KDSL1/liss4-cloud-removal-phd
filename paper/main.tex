@@ -1,0 +1,77 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\title{Physics-Guided, SAR-Aided Generative Cloud and Cloud-Shadow Removal for High-Resolution LISS-IV Satellite Imagery}
+
+\author{\IEEEauthorblockN{Ramachandran Arichandran, Kattepogu Venkata Subba Rao, Kara Divya Sreelekha, \\ Mattapalli Kavya, Chinthalapudi Sai, and Nenavathu Mahesh Naik}
+\IEEEauthorblockA{Department of Allied Computer Science \& Engineering, Vignan's Lara Institute of Technology \& Science, Vadlamudi, Guntur, India}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Persistent monsoonal cloud cover severely limits operational Earth observation over North-East India (NER), where 5.8\,m ISRO Resourcesat LISS-IV imagery (Green, Red, NIR) is essential for agricultural, hydrological, and land-cover monitoring. Existing optical-only physics diffusion frameworks cannot recover surface geometry beneath opaque clouds, whereas SAR-optical conditional GANs neither model coupled haze--cloud physics nor explicitly separate cloud shadows. We present a unified physics-guided, SAR-aided generative framework tailored to 3-band LISS-IV imagery. A lightweight Physical Parameter Network (PPN) estimates cloud mask, transmission, cloud component, and per-band atmospheric light, while a modality-dropout cross-attention encoder fuses co-registered Sentinel-1 SAR (VV, VH) and optional temporal/DEM priors. We benchmark deterministic U-Net, SAR-Opt-cGAN, DSen2-CR, GLF-CR, physics-guided GAN, and structure-aware conditional diffusion (with Phase-Congruency Self-Attention and fast DDIM sampling) behind a single interface with exact clear-pixel compositing ($\max_{p \notin \Omega_M} |\hat{J}_{\text{out}}(p) - I(p)| = 0$). Pixel-level epistemic uncertainty is quantified via Monte-Carlo dropout and diffusion ensemble variance to measure confident Hallucination Rate ($\text{HR}@\tau$) and Area Under Risk-Coverage (AURC). All quantitative tables and 300\,DPI figures are auto-generated from versioned JSON evaluation logs and multi-seed Wilcoxon tests to enforce strict claim--evidence alignment.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Cloud removal, cloud shadow, LISS-IV, SAR-optical fusion, physics-guided diffusion, conditional GAN, epistemic uncertainty, North-East India.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Optical remote sensing underpins land-use and land-cover (LULC) mapping, disaster response, and vegetation monitoring, yet global cloud cover averages approximately 67\%~\cite{king2013modis} and peaks sharply across monsoonal North-East India (NER). The Linear Imaging Self-Scanning Sensor IV (LISS-IV) provides 5.8\,m spatial resolution in three spectral bands---B2 (Green), B3 (Red), and B4 (NIR)---resolving small agricultural plots, road corridors, and river channels lost in coarser sensors. However, the absence of blue, SWIR, and thermal bands makes cloud and cloud-shadow separation substantially harder than on Sentinel-2.
+
+Recent generative approaches advance two complementary axes: Ma and Liu~\cite{ma2025physics} introduce a coupled haze--cloud Physical Parameter Network (PPN) with Structure-Aware Self-Attention (SAS) inside a diffusion backbone, while SAR-optical fusion models such as SAR-Opt-cGAN~\cite{grohnfeldt2018cgan}, DSen2-CR~\cite{meraner2020dsen2cr}, GLF-CR~\cite{xu2022glfcr}, UnCRtainTS~\cite{ebel2023uncrtaints}, and DiffCR~\cite{zou2024diffcr} leverage cloud-penetrating Sentinel-1 SAR backscatter. Our framework unifies coupled 3-band LISS-IV physics inversion, SAR/temporal cross-attention with modality dropout, explicit cloud-shadow synthesis, exact clear-pixel compositing, and calibrated uncertainty governance.
+
+\section{Methodology}
+\subsection{Problem Formulation and Exact Clear-Pixel Compositing}
+Given a cloudy LISS-IV patch $I \in \mathbb{R}^{H \times W \times 3}$, a binary/soft cloud--shadow mask $M$, and optional auxiliary inputs $S$ (Sentinel-1 SAR VV/VH, temporal reference, DEM), every backbone implements $\hat{J} = G(I, M, S)$ followed by exact compositing:
+\begin{equation}
+\hat{J}_{\text{out}} = M \odot \hat{J} + (1 - M) \odot I.
+\label{eq:composite}
+\end{equation}
+Equation~\eqref{eq:composite} guarantees zero radiometric modification outside $\Omega_M$.
+
+\subsection{Coupled LISS-IV Degradation and Physical Parameter Network}
+Adapting~\cite{ma2025physics} to 3-band LISS-IV, atmospheric degradation is modeled as
+\begin{equation}
+I = M \odot \bigl(J \odot T + A_c \odot (1 - T)\bigr) + C,
+\label{eq:coupled}
+\end{equation}
+where $A_c \in \mathbb{R}^3$ is predicted per band to capture NIR vs.\ visible scattering differences, and SAR channels augment the PPN under opaque clouds.
+
+\subsection{Structure-Aware Attention, Cross-Attention, and Training Objectives}
+Auxiliary SAR/DEM features fuse via bottleneck cross-attention trained with modality dropout. A differentiable phase-congruency-weighted gradient covariance extractor computes local anisotropy $\mathcal{A} = (\lambda_1 - \lambda_2)/(\lambda_1 + \lambda_2 + \epsilon)$ to guide Structure-Aware Self-Attention (SAS). GAN variants optimize
+\begin{equation}
+\mathcal{L}_G = \mathcal{L}_{\text{adv}} + \lambda_1 \mathcal{L}_1^M + \lambda_2 \mathcal{L}_{\text{perc}} + \lambda_3 \mathcal{L}_{\text{SAM}},
+\label{eq:gan_loss}
+\end{equation}
+while conditional diffusion models optimize
+\begin{equation}
+\mathcal{L}_{\text{diff}} = \|\epsilon - \epsilon_\theta\|_1 + \lambda_4 \operatorname{TV}(\hat{J}) + \lambda_5 \bigl(1 - \operatorname{FSIM}(\hat{J}, J)\bigr),
+\label{eq:diff_loss}
+\end{equation}
+sampled rapidly via transmission-blended DDIM steps.
+
+\section{Experimental Protocol and KPIs}
+Splits are enforced strictly at the \emph{scene level} (zero spatial leakage). All metrics---PSNR, SSIM, RMSE, per-band MAE, SAM ($^\circ$), ERGAS, NDVI error, downstream K-Means LULC Overall Accuracy and Cohen's $\kappa$, Hallucination Rate ($\text{HR}@\tau$), Uncertainty--Error Spearman $\rho$, and AURC---are computed strictly over masked cloud/shadow regions $\Omega_M$ as well as full patches, stratified by cloud-cover bin: Low ($<20\%$), Medium ($20\text{--}50\%$), and High ($>50\%$).
+
+% Auto-generated IEEE booktabs tables exported by `python -m liss4_cloud_removal.cli run-phd-suite`
+% Uncomment after copying verified real-data tables into paper/tables/:
+% \input{tables/table2_cloud_metrics.tex}
+% \input{tables/table3_model_efficiency.tex}
+% \input{tables/table4_cloud_bins.tex}
+% \input{tables/table5_ablation.tex}
+
+\section{Reproducible Code and Real-Time Colab GPU Pipeline}
+The full open-source PyTorch codebase, automated KPI verification suite, scene-level SEN12MS-CR and LISS-IV loaders, and real-time Google Colab GPU inference notebook are publicly archived at \url{https://github.com/KDSL1/liss4-cloud-removal-phd}.
+
+\section{Conclusion}
+We presented a reproducible, physics-guided, SAR-aided generative framework for 5.8\,m LISS-IV cloud and cloud-shadow removal combining exact clear-pixel compositing, structure-aware diffusion, multi-modal cross-attention, and quantitative hallucination governance. Future work will scale real ISRO Bhoonidhi NER validation, consistency distillation for 2--4 step sampling, and multi-sensor transfer to LISS-III and AWiFS.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+\end{document}
