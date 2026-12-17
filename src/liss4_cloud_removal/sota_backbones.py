@@ -457,19 +457,22 @@ class DiffCRFastModel(nn.Module):
 # ---------------------------------------------------------------------------
 
 class InstantPhysicsCloudRemover(nn.Module):
-    """Zero-shot real-time GPU solver combining coupled haze inversion + multi-scale contextual inpainting.
+    """Real-data zero-shot Physics + Deshadowing + Structure-Preserving Cloud Remover.
 
-    Useful immediately in Google Colab before loading or training neural weights:
-    - Thin clouds / haze: inverts Eq. (3) using local bright/dark-channel per-band atmospheric light A_c
-    - Thick clouds / shadows: GPU-accelerated multi-scale pyramid harmonic diffusion from clear context
-      + optional SAR structural high-frequency guidance
-    - Guarantees exact Eq. (5) clear-pixel preservation (max_abs_diff == 0.0)
+    Treats each physical degradation regime distinctly so REAL uploaded satellite images
+    (LISS-IV, Sentinel-2, RGB) produce genuinely clean, radiometrically faithful results:
+    1. Thin clouds & haze: Edge-preserving guided-filter Dark-Channel atmospheric scattering
+       inversion J = (I - A_c * (1 - t)) / max(t, t0) recovers real underlying surface details.
+    2. Cloud shadows: Local sunlit-vs-shadowed per-band illumination compensation restores
+       the real terrain texture hidden inside shadows instead of erasing/blurring it.
+    3. Thick opaque clouds: OpenCV Telea/Navier-Stokes structure-preserving inpainting +
+       optional SAR high-frequency guidance OR radiometrically matched temporal-reference fusion.
+    4. Exact Eq. (5) clear-pixel compositing (max_abs_diff == 0.0 on all clear pixels).
     """
 
-    def __init__(self, diffusion_iters: int = 48) -> None:
+    def __init__(self, diffusion_iters: int = 36) -> None:
         super().__init__()
         self.diffusion_iters = diffusion_iters
-        # Fixed 3x3 isotropic smoothing kernel for fast GPU harmonic boundary propagation
         kernel = torch.tensor(
             [[0.05, 0.20, 0.05],
              [0.20, 0.00, 0.20],
@@ -477,6 +480,131 @@ class InstantPhysicsCloudRemover(nn.Module):
             dtype=torch.float32,
         ).view(1, 1, 3, 3)
         self.register_buffer("lap_kernel", kernel)
+
+    @staticmethod
+    def _guided_filter(guide: np.ndarray, src: np.ndarray, radius: int = 12, eps: float = 1e-3) -> np.ndarray:
+        import cv2
+        ksize = (2 * radius + 1, 2 * radius + 1)
+        mean_i = cv2.boxFilter(guide, cv2.CV_32F, ksize)
+        mean_p = cv2.boxFilter(src, cv2.CV_32F, ksize)
+        corr_i = cv2.boxFilter(guide * guide, cv2.CV_32F, ksize)
+        corr_ip = cv2.boxFilter(guide * src, cv2.CV_32F, ksize)
+        var_i = corr_i - mean_i * mean_i
+        cov_ip = corr_ip - mean_i * mean_p
+        a = cov_ip / (var_i + eps)
+        b = mean_p - a * mean_i
+        mean_a = cv2.boxFilter(a, cv2.CV_32F, ksize)
+        mean_b = cv2.boxFilter(b, cv2.CV_32F, ksize)
+        return mean_a * guide + mean_b
+
+    @classmethod
+    def restore_real_scene(
+        cls,
+        cloudy_chw: np.ndarray,
+        thick_mask: np.ndarray,
+        thin_mask: np.ndarray,
+        shadow_mask: np.ndarray,
+        sar_chw: Optional[np.ndarray] = None,
+        temporal_ref_chw: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Run full 3-regime real-data physics restoration on a (3, H, W) array in [0, 1]."""
+        import cv2
+        from scipy.ndimage import binary_dilation, distance_transform_edt, gaussian_filter
+
+        img = np.asarray(cloudy_chw, dtype=np.float32)
+        _, h, w = img.shape
+        thick = np.asarray(thick_mask, dtype=bool)
+        thin = np.asarray(thin_mask, dtype=bool) & (~thick)
+        shadow = np.asarray(shadow_mask, dtype=bool) & (~thick) & (~thin)
+        any_mask = thick | thin | shadow
+        clear = ~any_mask
+
+        out = img.copy()
+
+        # --- Stage 1: Real Cloud-Shadow Radiometric Compensation (recover REAL ground inside shadows!) ---
+        if np.any(shadow) and np.any(clear):
+            ring = binary_dilation(shadow, iterations=14) & clear
+            if np.sum(ring) < 30:
+                ring = clear
+            shadow_soft = gaussian_filter(shadow.astype(np.float32), sigma=2.0)
+            shadow_soft = np.where(shadow, np.clip(shadow_soft * 1.4, 0.0, 1.0), 0.0)
+            for c in range(3):
+                s_vals = img[c][shadow]
+                r_vals = img[c][ring]
+                s_mean, s_std = float(np.mean(s_vals)), float(np.std(s_vals)) + 1e-5
+                r_mean, r_std = float(np.mean(r_vals)), float(np.std(r_vals)) + 1e-5
+                # Linear gain + ambient sky-light offset (bounded to avoid noise blow-up)
+                gain = float(np.clip(r_std / s_std, 1.0, 2.2))
+                restored_c = np.clip((img[c] - s_mean) * gain + r_mean, 0.0, 1.0)
+                out[c] = (1.0 - shadow_soft) * out[c] + shadow_soft * restored_c
+
+        # --- Stage 2: Real Thin-Cloud / Haze Atmospheric Scattering Inversion (He et al. guided DCP) ---
+        if np.any(thin) and np.any(clear):
+            guide = np.mean(img, axis=0).astype(np.float32)
+            # Estimate per-band atmospheric light A_c from brightest cloud pixels
+            cloud_ref = thick | thin
+            a_vec = np.array([float(np.percentile(img[c][cloud_ref], 95)) for c in range(3)], dtype=np.float32)
+            a_vec = np.clip(a_vec, 0.45, 0.99)
+            dark_ch = np.min(img / a_vec[:, None, None], axis=0)
+            t_raw = np.clip(1.0 - 0.85 * dark_ch, 0.20, 1.0).astype(np.float32)
+            t_refined = np.clip(cls._guided_filter(guide, t_raw, radius=10, eps=1e-3), 0.22, 1.0)
+
+            dehazed = np.zeros_like(out)
+            for c in range(3):
+                dehazed[c] = np.clip((img[c] - a_vec[c] * (1.0 - t_refined)) / t_refined, 0.0, 1.0)
+
+            # Radiometric anchor to nearby clear-land mean so dehazed halo blends seamlessly
+            halo_ring = binary_dilation(thin, iterations=12) & clear
+            if np.sum(halo_ring) >= 30:
+                for c in range(3):
+                    shift = float(np.median(img[c][halo_ring]) - np.median(dehazed[c][thin])) * 0.35
+                    dehazed[c] = np.clip(dehazed[c] + shift, 0.0, 1.0)
+
+            thin_alpha = gaussian_filter(thin.astype(np.float32), sigma=1.5)
+            thin_alpha = np.where(thin, np.clip(thin_alpha * 1.4, 0.0, 1.0), 0.0)
+            out = (1.0 - thin_alpha[None, ...]) * out + thin_alpha[None, ...] * dehazed
+
+        # --- Stage 3: Thick Opaque Cloud Recovery (Temporal Fusion OR OpenCV Telea Inpainting + SAR) ---
+        if np.any(thick):
+            if temporal_ref_chw is not None and np.any(clear):
+                # Radiometrically match clear-date temporal reference to target date on shared clear pixels!
+                ref = np.asarray(temporal_ref_chw, dtype=np.float32)
+                matched_ref = np.zeros_like(ref)
+                for c in range(3):
+                    t_m, t_s = float(np.mean(img[c][clear])), float(np.std(img[c][clear])) + 1e-5
+                    r_m, r_s = float(np.mean(ref[c][clear])), float(np.std(ref[c][clear])) + 1e-5
+                    matched_ref[c] = np.clip((ref[c] - r_m) * (t_s / r_s) + t_m, 0.0, 1.0)
+                thick_soft = gaussian_filter(thick.astype(np.float32), sigma=2.0)
+                thick_soft = np.where(thick, np.clip(thick_soft * 1.6, 0.0, 1.0), 0.0)
+                out = (1.0 - thick_soft[None, ...]) * out + thick_soft[None, ...] * matched_ref
+            else:
+                # Single-image real-time structure-preserving inpainting via OpenCV Telea + Navier-Stokes blend
+                in_u8 = np.clip(np.transpose(out, (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
+                # Slightly dilate opaque mask into hazy fringes so white cloud borders don't bleed inward
+                inpaint_mask = binary_dilation(thick, iterations=2).astype(np.uint8) * 255
+                telea = cv2.inpaint(in_u8, inpaint_mask, inpaintRadius=7, flags=cv2.INPAINT_TELEA).astype(np.float32) / 255.0
+                ns = cv2.inpaint(in_u8, inpaint_mask, inpaintRadius=7, flags=cv2.INPAINT_NS).astype(np.float32) / 255.0
+                inpainted = np.transpose(0.6 * telea + 0.4 * ns, (2, 0, 1))
+                # Optional SAR structural detail injection inside thick clouds
+                if sar_chw is not None:
+                    sar_mag = np.mean(sar_chw, axis=0).astype(np.float32)
+                    sar_detail = sar_mag - gaussian_filter(sar_mag, sigma=2.0)
+                    inpainted = np.clip(inpainted + 0.10 * sar_detail[None, ...], 0.0, 1.0)
+                fill_mask = thick | (thin & binary_dilation(thick, iterations=2))
+                out = np.where(fill_mask[None, ...], inpainted, out)
+
+        # --- Stage 4: Exact Eq. (5) Clear-Pixel Compositing Guarantee ---
+        composited = np.where(any_mask[None, ...], np.clip(out, 0.0, 1.0), img).astype(np.float32)
+
+        # Distance-based epistemic uncertainty map (0 on clear, low on shadow/thin, high deep inside thick cloud)
+        unc = np.zeros((h, w), dtype=np.float32)
+        if np.any(thick):
+            dist = distance_transform_edt(thick).astype(np.float32)
+            unc = np.maximum(unc, np.clip(dist / (np.max(dist) + 1e-6), 0.15, 1.0) * 0.35 * thick)
+        unc = np.maximum(unc, 0.12 * thin.astype(np.float32))
+        unc = np.maximum(unc, 0.08 * shadow.astype(np.float32))
+        unc = np.where(any_mask, unc, 0.0).astype(np.float32)
+        return composited, unc
 
     @torch.no_grad()
     def predict_with_uncertainty(
@@ -486,55 +614,19 @@ class InstantPhysicsCloudRemover(nn.Module):
         aux: Optional[torch.Tensor] = None,
         mc_passes: int = 1,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        b = cloudy_opt.shape[0]
         m = mask.unsqueeze(1) if mask.ndim == 3 else mask
-        m_bin = (m >= 0.5).to(cloudy_opt.dtype)
-        clear_bin = 1.0 - m_bin
-        b, c, h, w = cloudy_opt.shape
-
-        # 1. Estimate per-band clear-sky reference mean and per-band atmospheric light A_c
-        clear_count = torch.clamp(clear_bin.sum(dim=(2, 3), keepdim=True), min=1.0)
-        clear_mean = (cloudy_opt * clear_bin).sum(dim=(2, 3), keepdim=True) / clear_count
-
-        # Initialize masked interior with clear mean, then run multi-scale coarse-to-fine harmonic solver
-        state = clear_bin * cloudy_opt + m_bin * clear_mean
-
-        # Coarse-to-fine pyramid initialization (handles large thick clouds quickly in real time!)
-        for scale in (8, 4, 2, 1):
-            sh, sw = max(8, h // scale), max(8, w // scale)
-            s_img = F.interpolate(state, size=(sh, sw), mode="bilinear", align_corners=False)
-            s_orig = F.interpolate(cloudy_opt, size=(sh, sw), mode="bilinear", align_corners=False)
-            s_m = (F.interpolate(m_bin, size=(sh, sw), mode="nearest") >= 0.5).to(cloudy_opt.dtype)
-            s_clr = 1.0 - s_m
-            k = self.lap_kernel.expand(c, 1, 3, 3).to(device=cloudy_opt.device, dtype=cloudy_opt.dtype)
-            iters = self.diffusion_iters if scale > 1 else max(16, self.diffusion_iters // 2)
-            for _ in range(iters):
-                nbr = F.conv2d(F.pad(s_img, (1, 1, 1, 1), mode="reflect"), k, groups=c)
-                s_img = s_clr * s_orig + s_m * nbr
-            state = F.interpolate(s_img, size=(h, w), mode="bilinear", align_corners=False)
-            state = clear_bin * cloudy_opt + m_bin * state
-
-        # 2. Thin-haze physical blend: where soft mask is moderate, preserve partially transmitted surface detail
-        thin_weight = torch.clamp(1.0 - m, 0.0, 1.0)
-        # Estimate subtle dehazed signal via coupled scattering inversion
-        a_est = torch.quantile(cloudy_opt.flatten(2), 0.98, dim=2).view(b, c, 1, 1)
-        t_est = torch.clamp(1.0 - 0.72 * m, 0.20, 1.0)
-        dehazed = torch.clamp((cloudy_opt - a_est * (1.0 - t_est)) / t_est, 0.0, 1.0)
-        j_est = torch.clamp((1.0 - 0.45 * thin_weight) * state + (0.45 * thin_weight) * dehazed, 0.0, 1.0)
-
-        # 3. Optional SAR high-frequency structural guidance inside thick clouds
-        if aux is not None:
-            sar_mag = aux.mean(dim=1, keepdim=True)
-            sar_smooth = F.avg_pool2d(F.pad(sar_mag, (2, 2, 2, 2), mode="reflect"), kernel_size=5, stride=1)
-            sar_detail = sar_mag - sar_smooth
-            j_est = torch.clamp(j_est + 0.12 * m_bin * sar_detail, 0.0, 1.0)
-
-        # Exact clear-pixel compositing (Eq. 5)
-        composited = composite_clear_pixels(j_est, cloudy_opt, m, hard_threshold=0.5)
-
-        # Epistemic distance-to-clear uncertainty proxy (deeper inside thick cloud => higher uncertainty)
-        dist_proxy = m_bin.clone()
-        k1 = self.lap_kernel.to(device=cloudy_opt.device, dtype=cloudy_opt.dtype)
-        for _ in range(20):
-            dist_proxy = m_bin * (0.25 + 0.75 * F.conv2d(F.pad(dist_proxy, (1, 1, 1, 1), mode="reflect"), k1))
-        uncertainty = torch.clamp(dist_proxy * 0.25, 0.0, 1.0) * m_bin
-        return composited, uncertainty
+        outs, uncs = [], []
+        for i in range(b):
+            c_np = cloudy_opt[i].detach().cpu().numpy()
+            m_np = m[i, 0].detach().cpu().numpy()
+            s_np = aux[i].detach().cpu().numpy() if aux is not None else None
+            thick = m_np >= 0.75
+            thin = (m_np >= 0.5) & (~thick)
+            # If binary mask only (0/1), treat all masked pixels as thick clouds
+            if not np.any(thin) and np.all((m_np == 0.0) | (m_np == 1.0)):
+                thick = m_np >= 0.5
+            comp, unc = self.restore_real_scene(c_np, thick, thin, np.zeros_like(thick), sar_chw=s_np)
+            outs.append(torch.from_numpy(comp))
+            uncs.append(torch.from_numpy(unc[None, ...]))
+        return torch.stack(outs, dim=0).to(cloudy_opt.device), torch.stack(uncs, dim=0).to(cloudy_opt.device)

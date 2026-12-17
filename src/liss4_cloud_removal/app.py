@@ -1,14 +1,17 @@
-"""Real-time interactive Streamlit web app for LISS-IV cloud & cloud-shadow removal.
+"""Real-time interactive Streamlit web app for REAL satellite cloud & cloud-shadow removal.
 
-Supports uploading ANY cloudy satellite image (.tif/.tiff GeoTIFF or .png/.jpg) plus optional
-Sentinel-1 SAR and Clear Ground Truth, running real-time cloud/shadow detection and exact
-clear-pixel composited reconstruction, and downloading the unclouded output + JSON audit log.
+Zero mock / zero synthetic fallbacks:
+- Independently upload ANY real cloudy satellite image (.tif/.tiff GeoTIFF or .png/.jpg)
+- Optionally upload a co-registered Sentinel-1 SAR image, a clear-date Temporal Reference image,
+  a trained PyTorch checkpoint (.pt), or a Clear Ground Truth image for live KPI auditing
+- Automatically detects thick clouds, thin haze halos, and cast shadows (with auto shadow-direction
+  estimation), removes them using real physics + deshadowing + inpainting/temporal/neural fusion,
+  guarantees exact Eq. (5) clear-pixel preservation (0.0 diff), and exports GeoTIFF/PNG + JSON log
 """
 
 from __future__ import annotations
 
 import io
-import json
 import tempfile
 from pathlib import Path
 
@@ -16,13 +19,13 @@ import matplotlib.cm as cm
 import numpy as np
 from PIL import Image
 import streamlit as st
+import torch
 
 from liss4_cloud_removal.realtime_engine import RealTimeCloudRemover, load_optical_image, load_optional_sar
-from liss4_cloud_removal.synthesis import synthesize_clouds_and_shadows, synthesize_liss4_sar_scene
 
-st.set_page_config(page_title="LISS-IV Real-Time Cloud Removal", layout="wide")
-st.title("LISS-IV Physics-Guided SAR-Optical Cloud & Shadow Removal")
-st.caption("Real-Time Interactive Viewer — Upload a Cloudy Satellite Image -> Get Unclouded Clear Output (Exact Clear-Pixel Preservation)")
+st.set_page_config(page_title="LISS-IV Real-Data Cloud Removal", layout="wide")
+st.title("LISS-IV / Sentinel-2 Real-Time Cloud & Cloud-Shadow Removal")
+st.caption("Upload ANY real cloudy satellite image (.tif GeoTIFF or .png/.jpg) -> Get an unclouded clear image with exact clear-pixel preservation")
 
 
 @st.cache_resource
@@ -34,127 +37,208 @@ def _chw_to_uint8(chw: np.ndarray) -> np.ndarray:
     return np.clip(np.transpose(chw, (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
 
 
+def _display_chw(chw: np.ndarray, is_geotiff: bool) -> np.ndarray:
+    """Display reflectance GeoTIFFs cleanly without altering underlying radiometric data."""
+    arr = np.transpose(chw, (1, 2, 0))
+    if is_geotiff and float(np.percentile(arr, 90)) < 0.45:
+        arr = np.clip(arr * 2.8, 0.0, 1.0)
+    return np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+
+
 def _uncertainty_rgb(unc: np.ndarray) -> np.ndarray:
     norm = unc / (float(np.max(unc)) + 1e-8) if float(np.max(unc)) > 0 else unc
     return (cm.inferno(np.clip(norm, 0.0, 1.0))[:, :, :3] * 255.0).astype(np.uint8)
 
 
 engine = _get_engine()
+REAL_SAMPLE_PATH = Path(__file__).resolve().parents[2] / "data" / "real_ner_s2" / "ner_assam_cloudy_truecolor_RGB.png"
 
 with st.sidebar:
-    st.header("1. Upload Cloudy Image")
+    st.header("1. Upload Your Real Cloudy Image")
     uploaded_cloudy = st.file_uploader(
-        "Upload Cloudy Satellite Image (.tif, .tiff, .png, .jpg)",
+        "Cloudy Satellite Image (.tif, .tiff, .png, .jpg)",
         type=["tif", "tiff", "png", "jpg", "jpeg"],
+        help="Supports 3-band LISS-IV GeoTIFF, 3/4/13-band Sentinel-2 GeoTIFF, or PNG/JPG satellite imagery.",
+    )
+    uploaded_temporal = st.file_uploader(
+        "Optional Clear-Date Temporal Reference (.tif, .png)",
+        type=["tif", "tiff", "png", "jpg", "jpeg"],
+        help="Optional clear acquisition of the same footprint for radiometrically matched thick-cloud fusion.",
     )
     uploaded_sar = st.file_uploader(
         "Optional Co-Registered Sentinel-1 SAR (.tif, .png)",
         type=["tif", "tiff", "png", "jpg", "jpeg"],
     )
     uploaded_gt = st.file_uploader(
-        "Optional Clear Ground Truth for Live KPIs",
+        "Optional Near-Date Clear Reference for Live KPIs",
         type=["tif", "tiff", "png", "jpg", "jpeg"],
     )
 
-    st.header("2. Model & Detection Controls")
+    use_real_sample = False
+    if uploaded_cloudy is None and REAL_SAMPLE_PATH.exists():
+        st.divider()
+        use_real_sample = st.checkbox(
+            "Load Real ESA Sentinel-2 Guwahati, Assam Scene (2025-11-06)",
+            value=False,
+            help="Loads the real Copernicus Sentinel-2 L2A orbital image over Guwahati / Brahmaputra River.",
+        )
+
+    st.header("2. Restoration Engine & Controls")
     model_name = st.selectbox(
-        "Reconstruction Backbone",
+        "Restoration Method",
         options=["instant_physics", "glf_cr", "dsen2cr", "diffcr", "sas_diffusion"],
         index=0,
-        help="instant_physics works immediately with zero training; neural backbones use trained/loaded weights.",
+        format_func=lambda k: {
+            "instant_physics": "Real-Data Physics (Dehaze + Deshadow + Inpaint/Temporal) [Ready Now]",
+            "glf_cr": "GLF-CR + PPN Neural Model (Upload Trained .pt)",
+            "dsen2cr": "DSen2-CR + UnCRtainTS Neural Model (Upload Trained .pt)",
+            "diffcr": "DiffCR Fast DDIM Neural Model (Upload Trained .pt)",
+            "sas_diffusion": "Physics-Guided SAS Diffusion (Upload Trained .pt)",
+        }[k],
     )
-    cloud_thr = st.slider("Cloud Detection Threshold", 0.35, 0.90, 0.62, 0.02)
+    uploaded_ckpt = None
+    if model_name != "instant_physics":
+        uploaded_ckpt = st.file_uploader("Upload Trained Checkpoint (.pt)", type=["pt", "pth"])
+        if uploaded_ckpt is None:
+            st.warning("No trained `.pt` checkpoint uploaded for this neural backbone. Switch to `Real-Data Physics` or upload weights trained on SEN12MS-CR / LISS-IV.")
+
+    cloud_thr = st.slider("Cloud Detection Threshold", 0.30, 0.90, 0.62, 0.02)
     shadow_thr = st.slider("Shadow Detection Threshold", 0.05, 0.40, 0.20, 0.02)
-    sun_az = st.slider("Solar Azimuth (deg)", 0, 360, 135, 5)
-    detect_shadows = st.checkbox("Detect & Remove Cloud Shadows", value=True)
+    detect_shadows = st.checkbox("Detect & Deshadow Cast Cloud Shadows", value=True)
+    auto_shadow_dir = st.checkbox("Auto-Estimate Sun/Shadow Direction", value=True)
+    sun_az = None if auto_shadow_dir else float(st.slider("Manual Solar Azimuth (deg)", 0, 360, 135, 5))
     mc_passes = st.slider("MC Dropout / Ensemble Passes", 1, 8, 3)
 
-    st.divider()
-    st.header("Synthetic NER Fallback")
-    synth_cov = st.slider("Synthetic Cloud Coverage", 0.10, 0.70, 0.35, 0.05)
-    synth_seed = st.number_input("Seed", min_value=1, max_value=9999, value=42)
+if uploaded_cloudy is None and not use_real_sample:
+    st.info(
+        "**Ready for real satellite imagery.** Upload any cloudy `.tif`/`.tiff` GeoTIFF (LISS-IV / Sentinel-2 / Landsat) "
+        "or `.png`/`.jpg` satellite image in the left sidebar to remove clouds and cloud shadows in real time."
+    )
+    st.stop()
 
-tmp_dir = Path(tempfile.mkdtemp(prefix="liss4_st_"))
+tmp_dir = Path(tempfile.mkdtemp(prefix="liss4_real_"))
 
 if uploaded_cloudy is not None:
     in_path = tmp_dir / uploaded_cloudy.name
     in_path.write_bytes(uploaded_cloudy.getvalue())
     loaded = load_optical_image(in_path)
-    cloudy_chw = loaded.array_norm
-    h, w = cloudy_chw.shape[1:]
-
-    sar_chw = None
-    if uploaded_sar is not None:
-        sar_path = tmp_dir / uploaded_sar.name
-        sar_path.write_bytes(uploaded_sar.getvalue())
-        sar_chw = load_optional_sar(sar_path, (h, w))
-
-    gt_chw = None
-    if uploaded_gt is not None:
-        gt_path = tmp_dir / uploaded_gt.name
-        gt_path.write_bytes(uploaded_gt.getvalue())
-        gt_chw = load_optical_image(gt_path).array_norm
-    source_label = f"Uploaded File: `{uploaded_cloudy.name}` ({w}×{h})"
+    source_name = uploaded_cloudy.name
 else:
-    clear_gt, sar_chw = synthesize_liss4_sar_scene(256, 256, seed=int(synth_seed))
-    samp = synthesize_clouds_and_shadows(clear_gt, sar_chw, target_coverage=float(synth_cov), seed=int(synth_seed) + 1)
-    cloudy_chw = samp.cloudy_opt
-    gt_chw = samp.clear_opt
-    synth_png = tmp_dir / "synthetic_ner_cloudy.png"
-    Image.fromarray(_chw_to_uint8(cloudy_chw)).save(synth_png)
-    loaded = load_optical_image(synth_png)
-    source_label = f"Synthetic NER LISS-IV Sample (seed={int(synth_seed)})"
+    loaded = load_optical_image(REAL_SAMPLE_PATH)
+    source_name = "S2C_46RCP_20251106_0_L2A (Real ESA Sentinel-2 Guwahati, Assam)"
 
-st.info(f"**Active Input:** {source_label} | **Backbone:** `{model_name}` | **Device:** `{engine.device}`")
+cloudy_chw = loaded.array_norm
+h, w = cloudy_chw.shape[1:]
+
+if uploaded_ckpt is not None and model_name != "instant_physics":
+    ckpt_path = tmp_dir / uploaded_ckpt.name
+    ckpt_path.write_bytes(uploaded_ckpt.getvalue())
+    engine.models[model_name].load_state_dict(torch.load(ckpt_path, map_location=engine.device, weights_only=True))
+    engine.models[model_name].eval()
+    st.success(f"Loaded trained checkpoint `{uploaded_ckpt.name}` into `{model_name}`.")
+
+temporal_chw = None
+if uploaded_temporal is not None:
+    tp = tmp_dir / uploaded_temporal.name
+    tp.write_bytes(uploaded_temporal.getvalue())
+    temporal_chw = load_optical_image(tp).array_norm
+    if temporal_chw.shape[1:] != (h, w):
+        t = torch.from_numpy(temporal_chw).unsqueeze(0)
+        temporal_chw = torch.nn.functional.interpolate(t, size=(h, w), mode="bilinear", align_corners=False)[0].numpy()
+
+sar_chw = None
+if uploaded_sar is not None:
+    sp = tmp_dir / uploaded_sar.name
+    sp.write_bytes(uploaded_sar.getvalue())
+    sar_chw = load_optional_sar(sp, (h, w))
+
+gt_chw = None
+if uploaded_gt is not None:
+    gp = tmp_dir / uploaded_gt.name
+    gp.write_bytes(uploaded_gt.getvalue())
+    gt_chw = load_optical_image(gp).array_norm
+    if gt_chw.shape[1:] != (h, w):
+        t = torch.from_numpy(gt_chw).unsqueeze(0)
+        gt_chw = torch.nn.functional.interpolate(t, size=(h, w), mode="bilinear", align_corners=False)[0].numpy()
+
+st.info(
+    f"**Input:** `{source_name}` ({w}×{h}, GeoTIFF={loaded.is_geotiff}) | "
+    f"**Engine:** `{model_name}` | **Device:** `{engine.device}`"
+)
 
 res = engine.remove_clouds_array(
     cloudy_chw=cloudy_chw,
     sar_chw=sar_chw,
     gt_chw=gt_chw,
+    temporal_ref_chw=temporal_chw,
+    valid_mask=loaded.valid_mask,
     model_name=model_name,  # type: ignore[arg-type]
     cloud_threshold=cloud_thr,
     shadow_threshold=shadow_thr,
-    sun_azimuth_deg=float(sun_az),
+    sun_azimuth_deg=sun_az,
     detect_shadows=detect_shadows,
     mc_passes=int(mc_passes),
 )
 
+mask_rgb = np.stack(
+    [
+        res.detection.thick_cloud_mask * 255,
+        res.detection.shadow_mask * 220,
+        res.detection.thin_cloud_mask * 255,
+    ],
+    axis=-1,
+).astype(np.uint8)
+
 c1, c2, c3, c4 = st.columns(4)
-c1.image(_chw_to_uint8(res.cloudy_chw), caption="Cloudy Input (G, R, NIR)")
+c1.image(_display_chw(res.cloudy_chw, loaded.is_geotiff), caption="Uploaded Cloudy Image")
 c2.image(
-    np.stack(
-        [res.detection.cloud_mask * 255, res.detection.shadow_mask * 220, np.zeros_like(res.mask_hw)],
-        axis=-1,
-    ).astype(np.uint8),
-    caption=f"Detected Mask ({res.detection.total_fraction*100:.1f}% | Red=Cloud, Green=Shadow)",
+    mask_rgb,
+    caption=(
+        f"Detected Mask ({res.detection.total_fraction*100:.1f}% | "
+        f"Red=Thick, Blue=Thin Haze, Green=Shadow)"
+    ),
 )
-c3.image(_chw_to_uint8(res.clear_chw), caption="Unclouded Clear Output (Exact Composited)")
+c3.image(_display_chw(res.clear_chw, loaded.is_geotiff), caption="Unclouded Clear Output (Exact Clear Pixels Preserved)")
 c4.image(_uncertainty_rgb(res.uncertainty_hw), caption="Epistemic Uncertainty Heatmap")
 
-st.subheader("Real-Time Scientific Integrity & KPI Audit")
+st.subheader("Real-Time Scientific Integrity & Processing Audit")
 m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Inference Latency", f"{res.latency_ms:.1f} ms")
-m2.metric("Cloud / Shadow %", f"{res.detection.total_fraction*100:.1f}%")
+m1.metric("Latency", f"{res.latency_ms:.1f} ms")
+m2.metric(
+    "Cloud + Shadow %",
+    f"{res.detection.total_fraction*100:.1f}%",
+    help=f"Thick: {np.mean(res.detection.thick_cloud_mask)*100:.1f}% | Thin Haze: {np.mean(res.detection.thin_cloud_mask)*100:.1f}% | Shadow: {np.mean(res.detection.shadow_mask)*100:.1f}%",
+)
 m3.metric("Clear-Pixel Max Diff", f"{res.clear_pixel_max_diff:.1e}")
 if res.kpis is not None:
     m4.metric("Masked PSNR (dB)", f"{res.kpis['masked_psnr_db']:.2f}")
     m5.metric("Masked SAM (deg)", f"{res.kpis['masked_sam_deg']:.2f}")
 else:
-    m4.metric("Params (M)", f"{res.params_m:.3f}")
+    m4.metric("Auto Shadow Vec", str(res.detection.estimated_shadow_offset))
     m5.metric("Exact Eq. 5 Pass", "PASS" if res.clear_pixel_max_diff == 0.0 else "FAIL")
 
-# Downloads
 saved = engine.save_outputs(loaded, res, tmp_dir / "exports")
+cols = st.columns(3 if "clear_geotiff" in saved else 2)
+if "clear_geotiff" in saved:
+    cols[0].download_button(
+        label="Download Unclouded GeoTIFF (.tif, CRS Preserved)",
+        data=Path(saved["clear_geotiff"]).read_bytes(),
+        file_name="unclouded_clear.tif",
+        mime="image/tiff",
+    )
+    png_col, log_col = cols[1], cols[2]
+else:
+    png_col, log_col = cols[0], cols[1]
+
 buf = io.BytesIO()
-Image.fromarray(_chw_to_uint8(res.clear_chw)).save(buf, format="PNG")
-d1, d2 = st.columns(2)
-d1.download_button(
+Image.fromarray(_display_chw(res.clear_chw, loaded.is_geotiff)).save(buf, format="PNG")
+png_col.download_button(
     label="Download Unclouded Clear Image (PNG)",
     data=buf.getvalue(),
     file_name="unclouded_clear.png",
     mime="image/png",
 )
-d2.download_button(
+log_col.download_button(
     label="Download Scientific Audit Log (JSON)",
     data=Path(saved["log_json"]).read_text(encoding="utf-8"),
     file_name="processing_log.json",
@@ -162,5 +246,5 @@ d2.download_button(
 )
 
 if res.kpis is not None:
-    with st.expander("Detailed Region-Restricted PhD KPIs (JSON)", expanded=False):
+    with st.expander("Region-Restricted KPIs Against Uploaded Reference (JSON)", expanded=True):
         st.json(res.kpis)

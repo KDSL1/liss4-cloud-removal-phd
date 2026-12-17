@@ -15,6 +15,7 @@ build/
 # Large Scientific Data & Checkpoints (track via DVC / Git-LFS / external storage)
 data/raw/
 data/processed/
+data/real_ner_s2/
 data/synthetic/*.tif
 data/synthetic/*.tiff
 *.tif

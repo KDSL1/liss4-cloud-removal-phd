@@ -61,7 +61,7 @@ else:
     print("WARNING: Running on CPU. Switch to Runtime -> Change runtime type -> GPU for real-time acceleration.")
 
 # Install required packages cleanly (no-op if already installed)
-pkgs = ["rasterio", "gradio>=4.0", "scikit-image", "scikit-learn", "scipy", "huggingface_hub", "PyYAML"]
+pkgs = ["rasterio", "gradio>=4.0", "scikit-image", "scikit-learn", "scipy", "huggingface_hub", "PyYAML", "opencv-python-headless"]
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
 print("Dependencies ready.")
 """
@@ -185,44 +185,53 @@ def _gray_to_heatmap(arr_hw: np.ndarray, cmap_name: str = "inferno") -> np.ndarr
 
 def run_realtime_ui(
     cloudy_file,
+    temporal_file,
     sar_file,
     gt_file,
     model_name: str,
     cloud_thr: float,
     shadow_thr: float,
+    auto_shadow: bool,
     sun_azimuth: float,
     detect_shadows: bool,
     mc_passes: int,
     ddim_steps: int,
-    use_synthetic_sample: bool,
 ):
-    out_dir = Path(tempfile.mkdtemp(prefix="liss4_rt_"))
+    if cloudy_file is None:
+        raise gr.Error("Please upload a real cloudy satellite image (.tif, .tiff, .png, or .jpg).")
 
-    if use_synthetic_sample or cloudy_file is None:
-        clear_gt, sar_arr = synthesize_liss4_sar_scene(256, 256, seed=42)
-        samp = synthesize_clouds_and_shadows(clear_gt, sar_arr, target_coverage=0.35, seed=99)
-        cloudy_chw = samp.cloudy_opt
-        gt_chw = samp.clear_opt
-        sar_chw = samp.sar
-        # Save synthetic cloudy image as a temporary PNG so save_outputs works uniformly
-        tmp_in = out_dir / "synthetic_cloudy.png"
-        Image.fromarray(_chw_to_uint8_hwc(cloudy_chw)).save(tmp_in)
-        loaded = load_optical_image(tmp_in)
-    else:
-        loaded = load_optical_image(cloudy_file.name if hasattr(cloudy_file, "name") else cloudy_file)
-        cloudy_chw = loaded.array_norm
-        h, w = cloudy_chw.shape[1:]
-        sar_chw = load_optional_sar(sar_file.name if hasattr(sar_file, "name") else sar_file, (h, w)) if sar_file else None
-        gt_chw = load_optical_image(gt_file.name if hasattr(gt_file, "name") else gt_file).array_norm if gt_file else None
+    out_dir = Path(tempfile.mkdtemp(prefix="liss4_rt_"))
+    loaded = load_optical_image(cloudy_file.name if hasattr(cloudy_file, "name") else cloudy_file)
+    cloudy_chw = loaded.array_norm
+    h, w = cloudy_chw.shape[1:]
+
+    temporal_chw = None
+    if temporal_file is not None:
+        temporal_chw = load_optical_image(temporal_file.name if hasattr(temporal_file, "name") else temporal_file).array_norm
+        if temporal_chw.shape[1:] != (h, w):
+            temporal_chw = torch.nn.functional.interpolate(
+                torch.from_numpy(temporal_chw).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False
+            )[0].numpy()
+
+    sar_chw = load_optional_sar(sar_file.name if hasattr(sar_file, "name") else sar_file, (h, w)) if sar_file else None
+    gt_chw = None
+    if gt_file is not None:
+        gt_chw = load_optical_image(gt_file.name if hasattr(gt_file, "name") else gt_file).array_norm
+        if gt_chw.shape[1:] != (h, w):
+            gt_chw = torch.nn.functional.interpolate(
+                torch.from_numpy(gt_chw).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False
+            )[0].numpy()
 
     res = ENGINE.remove_clouds_array(
         cloudy_chw=cloudy_chw,
         sar_chw=sar_chw,
         gt_chw=gt_chw,
+        temporal_ref_chw=temporal_chw,
+        valid_mask=loaded.valid_mask,
         model_name=model_name,
         cloud_threshold=cloud_thr,
         shadow_threshold=shadow_thr,
-        sun_azimuth_deg=sun_azimuth,
+        sun_azimuth_deg=None if auto_shadow else float(sun_azimuth),
         detect_shadows=detect_shadows,
         mc_passes=int(mc_passes),
         ddim_steps=int(ddim_steps),
@@ -234,8 +243,10 @@ def run_realtime_ui(
         "model": res.model_name,
         "device": res.device,
         "latency_ms": round(res.latency_ms, 2),
-        "cloud_fraction_pct": round(res.detection.cloud_fraction * 100.0, 2),
-        "shadow_fraction_pct": round(res.detection.shadow_fraction * 100.0, 2),
+        "thick_cloud_pct": round(float(np.mean(res.detection.thick_cloud_mask)) * 100.0, 2),
+        "thin_haze_pct": round(float(np.mean(res.detection.thin_cloud_mask)) * 100.0, 2),
+        "shadow_pct": round(res.detection.shadow_fraction * 100.0, 2),
+        "estimated_shadow_vector": res.detection.estimated_shadow_offset,
         "clear_pixel_max_abs_diff": res.clear_pixel_max_diff,
         "exact_clear_pixel_preservation_pass": res.clear_pixel_max_diff == 0.0,
         "params_M": round(res.params_m, 3),
@@ -252,7 +263,11 @@ def run_realtime_ui(
             "Hallucination_Rate": round(res.kpis["hallucination_rate"], 4),
         }
 
-    mask_vis = np.stack([res.detection.cloud_mask * 255, res.detection.shadow_mask * 220, np.zeros_like(res.mask_hw)], axis=-1).astype(np.uint8)
+    mask_vis = np.stack([
+        res.detection.thick_cloud_mask * 255,
+        res.detection.shadow_mask * 220,
+        res.detection.thin_cloud_mask * 255,
+    ], axis=-1).astype(np.uint8)
     return (
         _chw_to_uint8_hwc(res.cloudy_chw),
         _chw_to_uint8_hwc(res.clear_chw),
@@ -263,39 +278,40 @@ def run_realtime_ui(
     )
 
 
-with gr.Blocks(title="LISS-IV Real-Time Cloud Removal (Colab GPU)") as demo:
-    gr.Markdown("## Real-Time Satellite Cloud & Cloud-Shadow Removal (LISS-IV + Sentinel-1 SAR)")
+with gr.Blocks(title="LISS-IV Real-Data Cloud Removal (Colab GPU)") as demo:
+    gr.Markdown("## Real-Time Satellite Cloud & Cloud-Shadow Removal (Upload Real GeoTIFF / PNG / JPG)")
     with gr.Row():
         with gr.Column(scale=1):
-            cloudy_in = gr.File(label="Upload Cloudy Satellite Image (.tif / .png / .jpg)")
+            cloudy_in = gr.File(label="Upload Real Cloudy Satellite Image (.tif / .png / .jpg)")
+            temporal_in = gr.File(label="Optional Clear-Date Temporal Reference (.tif / .png)")
             sar_in = gr.File(label="Optional Co-Registered Sentinel-1 SAR (.tif / .png)")
-            gt_in = gr.File(label="Optional Clear Ground Truth for Live KPIs (.tif / .png)")
-            use_synth = gr.Checkbox(value=False, label="Run Instant Built-In NER LISS-IV Synthetic Sample")
+            gt_in = gr.File(label="Optional Clear Reference for Live KPIs (.tif / .png)")
             model_dd = gr.Dropdown(
                 choices=["instant_physics", "sas_diffusion", "glf_cr", "dsen2cr", "diffcr"],
                 value="instant_physics",
-                label="Reconstruction Backbone",
+                label="Restoration Engine (Use instant_physics for immediate real-data use)",
             )
-            cloud_sl = gr.Slider(0.35, 0.90, value=0.62, step=0.02, label="Cloud Detection Threshold")
+            cloud_sl = gr.Slider(0.30, 0.90, value=0.62, step=0.02, label="Cloud Detection Threshold")
             shadow_sl = gr.Slider(0.05, 0.40, value=0.20, step=0.02, label="Shadow Detection Threshold")
-            sun_sl = gr.Slider(0.0, 360.0, value=135.0, step=5.0, label="Solar Azimuth (deg)")
-            det_sh = gr.Checkbox(value=True, label="Detect & Remove Cloud Shadows")
+            auto_sh = gr.Checkbox(value=True, label="Auto-Estimate Sun/Shadow Direction")
+            sun_sl = gr.Slider(0.0, 360.0, value=135.0, step=5.0, label="Manual Solar Azimuth (if Auto unchecked)")
+            det_sh = gr.Checkbox(value=True, label="Detect & Deshadow Cloud Shadows")
             mc_sl = gr.Slider(1, 12, value=4, step=1, label="MC Dropout / Ensemble Passes")
-            ddim_sl = gr.Slider(5, 50, value=10, step=5, label="DiffCR DDIM Sampling Steps")
+            ddim_sl = gr.Slider(5, 50, value=10, step=5, label="DiffCR / SAS-Diffusion DDIM Steps")
             run_btn = gr.Button("Remove Clouds in Real Time", variant="primary")
         with gr.Column(scale=2):
             with gr.Row():
-                out_cloudy = gr.Image(label="Cloudy Input")
+                out_cloudy = gr.Image(label="Uploaded Cloudy Input")
                 out_clear = gr.Image(label="Unclouded Clear Output (Exact Clear Pixels Preserved)")
             with gr.Row():
-                out_mask = gr.Image(label="Detected Mask (Red=Cloud, Green=Shadow)")
+                out_mask = gr.Image(label="Detected Mask (Red=Thick, Blue=Thin Haze, Green=Shadow)")
                 out_unc = gr.Image(label="Epistemic Uncertainty Heatmap")
             out_json = gr.JSON(label="Live PhD KPI & Scientific Integrity Audit")
             out_file = gr.File(label="Download Unclouded Output (GeoTIFF / PNG)")
 
     run_btn.click(
         fn=run_realtime_ui,
-        inputs=[cloudy_in, sar_in, gt_in, model_dd, cloud_sl, shadow_sl, sun_sl, det_sh, mc_sl, ddim_sl, use_synth],
+        inputs=[cloudy_in, temporal_in, sar_in, gt_in, model_dd, cloud_sl, shadow_sl, auto_sh, sun_sl, det_sh, mc_sl, ddim_sl],
         outputs=[out_cloudy, out_clear, out_mask, out_unc, out_json, out_file],
     )
 
