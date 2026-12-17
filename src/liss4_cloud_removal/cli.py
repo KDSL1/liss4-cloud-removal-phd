@@ -13,6 +13,7 @@ from rasterio.transform import from_origin
 import torch
 import typer
 
+from liss4_cloud_removal.experiments import run_comparative_and_ablation_suite
 from liss4_cloud_removal.inference import infer_geotiff
 from liss4_cloud_removal.metrics import (
     aggregate_reports,
@@ -192,6 +193,17 @@ def infer_geotiff_cmd(
         mc_passes=mc_passes,
     )
     typer.echo(json.dumps(log, indent=2))
+
+
+@app.command("run-phd-suite")
+def run_phd_suite_cmd(
+    out_dir: Path = typer.Option(Path("outputs/phd_suite"), help="Output directory for Tables II-V, figures, and Claim-Evidence audit."),
+    patch_size: int = typer.Option(128, help="Patch size (128 for CPU smoke, 256 for GPU)."),
+) -> None:
+    """Run full /science multi-seed Tables II-V benchmark, ablations, figures, and Claim-Evidence audit."""
+    audit = run_comparative_and_ablation_suite(out_dir=out_dir, patch_size=patch_size)
+    typer.echo(f"Exported Tables II-V, 300 DPI figures, and Claim-Evidence audit to {out_dir}")
+    typer.echo(f"Wilcoxon test (Instant Physics vs Cloudy PSNR): p={audit['wilcoxon_instant_vs_cloudy_psnr']['p_value']:.3e}")
 
 
 if __name__ == "__main__":

@@ -428,6 +428,26 @@ def export_latex_table2(summary: Dict[str, Dict[str, float]], caption_suffix: st
     return "\n".join(lines) + "\n"
 
 
+def export_latex_table3(summary: Dict[str, Dict[str, float]], caption_suffix: str = "") -> str:
+    """Export IEEE-style booktabs LaTeX for Table III (Model Size and Speed)."""
+    lines = [
+        r"\begin{table}[t]",
+        r"\centering",
+        f"\\caption{{Model Size and Speed (256$\\times$256 Tile){caption_suffix}}}",
+        r"\label{tab:model_efficiency}",
+        r"\begin{tabular}{lcc}",
+        r"\toprule",
+        r"Method & Params (M) & Time per tile (s) \\",
+        r"\midrule",
+    ]
+    for method, m in summary.items():
+        if method.lower().startswith("cloudy"):
+            continue
+        lines.append(f"{method} & {m['params_m']:.3f} & {m['time_per_tile_s']:.4f} \\\\")
+    lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
+    return "\n".join(lines) + "\n"
+
+
 def export_latex_table4(reports: Sequence[KPIReport], caption_suffix: str = "") -> str:
     """Export IEEE-style booktabs LaTeX for Table IV (PSNR / SAM by Cloud-Cover Bin)."""
     methods = list(dict.fromkeys(r.method for r in reports))
@@ -453,5 +473,26 @@ def export_latex_table4(reports: Sequence[KPIReport], caption_suffix: str = "") 
                 sam = float(np.nanmean([x.masked_sam_deg for x in sub]))
                 cells.append(f"{psnr:.2f} / {sam:.2f}")
         lines.append(f"{method} & " + " & ".join(cells) + r" \\")
+    lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
+    return "\n".join(lines) + "\n"
+
+
+def export_latex_table5(ablation_summary: Dict[str, Dict[str, float]], caption_suffix: str = "") -> str:
+    """Export IEEE-style booktabs LaTeX for Table V (Ablation Study)."""
+    lines = [
+        r"\begin{table}[t]",
+        r"\centering",
+        f"\\caption{{Ablation Study (Cloud-Region Metrics){caption_suffix}}}",
+        r"\label{tab:ablation_study}",
+        r"\begin{tabular}{lcccc}",
+        r"\toprule",
+        r"Variant & PSNR (dB) $\uparrow$ & SSIM $\uparrow$ & SAM ($^\circ$) $\downarrow$ & Clear Diff \\",
+        r"\midrule",
+    ]
+    for variant, m in ablation_summary.items():
+        lines.append(
+            f"{variant} & {m['masked_psnr_db']:.2f} & {m['masked_ssim']:.4f} & "
+            f"{m['masked_sam_deg']:.2f} & {m['clear_pixel_max_diff']:.4f} \\\\"
+        )
     lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table}"])
     return "\n".join(lines) + "\n"

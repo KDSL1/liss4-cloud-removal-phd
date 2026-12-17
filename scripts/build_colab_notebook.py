@@ -111,6 +111,9 @@ else:
         "inference.py",
         "trainer.py",
         "realtime_engine.py",
+        "datasets.py",
+        "figures.py",
+        "experiments.py",
     ]
     embedded_sources: Dict[str, str] = {}
     for m in module_names:
@@ -506,6 +509,37 @@ tex4 = export_latex_table4(all_reports, caption_suffix=" [SYNTHETIC BENCHMARK DE
 Path("table2_colab.tex").write_text(tex2, encoding="utf-8")
 Path("table4_colab.tex").write_text(tex4, encoding="utf-8")
 print("\\n--- IEEE LaTeX Table II Preview ---\\n" + tex2)
+"""
+        )
+    )
+
+    # 9. Cell 8: Full Paper Tables II-V, 300 DPI Figures & Claim-Evidence Audit
+    cells.append(
+        _md(
+            """
+## 8. 1-Click Full Paper Tables II-V, 300 DPI IEEE Figures & Claim-Evidence Audit (MVP-2)
+Runs strict scene-level splits (zero leakage), exports all four IEEE `booktabs` LaTeX tables (`table2_cloud_metrics.tex` through `table5_ablation.tex`), generates 300 DPI qualitative/spectral/cloud-bin figures, and writes `claim_evidence_audit.md`.
+"""
+        )
+    )
+    cells.append(
+        _code(
+            """
+# @title Generate Complete Paper Tables II-V, 300 DPI Figures & Claim-Evidence Audit
+from IPython.display import Image as IPyImage, Markdown, display
+from liss4_cloud_removal.experiments import run_comparative_and_ablation_suite
+
+audit = run_comparative_and_ablation_suite(
+    out_dir="phd_thesis_outputs",
+    seeds=(42, 1337, 2026),
+    patch_size=128,
+    device=DEVICE,
+    mode_label="SYNTHETIC_DEMO_ONLY",
+)
+display(Markdown(Path("phd_thesis_outputs/claim_evidence_audit.md").read_text(encoding="utf-8")))
+display(IPyImage(filename="phd_thesis_outputs/fig_qualitative_panel.png"))
+display(IPyImage(filename="phd_thesis_outputs/fig_spectral_profiles.png"))
+display(IPyImage(filename="phd_thesis_outputs/fig_cloud_bin_scaling.png"))
 """
         )
     )
