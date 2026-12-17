@@ -1,0 +1,49 @@
+project:
+  name: liss4-cloud-removal-phd
+  sensor: LISS-IV
+  bands: [B2_Green, B3_Red, B4_NIR]
+  gsd_meters: 5.8
+  study_area: North-East India (NER)
+
+data:
+  patch_size: 256
+  overlap: 64
+  normalization:
+    method: per_band_percentile
+    low_percentile: 2.0
+    high_percentile: 98.0
+    allow_histogram_equalization: false
+  split_level: scene
+  cloud_cover_bins:
+    low_max: 0.20
+    medium_max: 0.50
+
+synthesis:
+  coverage_min: 0.10
+  coverage_max: 0.70
+  shadow_offset_px: 12
+  shadow_darkening: 0.45
+
+training:
+  seeds: [42, 1337, 2026]
+  gan_lr: 2.0e-4
+  diffusion_lr: 1.0e-4
+  diffusion_train_steps: 1000
+  ddim_sample_steps: 50
+  ppn_reg_weight: 0.01
+  lambda_l1_masked: 100.0
+  lambda_perceptual: 0.1
+  lambda_sam: 10.0
+  modality_dropout_prob: 0.25
+
+inference:
+  tile_size: 256
+  stride: 192
+  mc_dropout_passes: 8
+  exact_clear_pixel_compositing: true
+
+kpis:
+  mask_threshold: 0.5
+  hallucination_error_threshold: 0.10
+  hallucination_uncertainty_quantile: 0.50
+  downstream_lulc_classes: 4

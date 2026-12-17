@@ -1,0 +1,41 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large Scientific Data & Checkpoints (track via DVC / Git-LFS / external storage)
+data/raw/
+data/processed/
+data/synthetic/*.tif
+data/synthetic/*.tiff
+*.tif
+*.tiff
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+outputs/
+runs/
+mlruns/
+wandb/
+
+# Keep directory placeholders
+!data/.gitkeep
+!outputs/.gitkeep
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log
