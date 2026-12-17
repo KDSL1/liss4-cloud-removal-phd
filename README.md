@@ -1,6 +1,7 @@
 # LISS-IV Physics-Guided SAR-Optical Cloud & Cloud-Shadow Removal
 
-[![CI](https://github.com/<YOUR-ORG>/<YOUR-REPO>/actions/workflows/ci.yml/badge.svg)](https://github.com/<YOUR-ORG>/<YOUR-REPO>/actions/workflows/ci.yml)
+[![CI](https://github.com/KDSL1/liss4-cloud-removal-phd/actions/workflows/ci.yml/badge.svg)](https://github.com/KDSL1/liss4-cloud-removal-phd/actions/workflows/ci.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/KDSL1/liss4-cloud-removal-phd/blob/main/notebooks/LISS4_RealTime_Cloud_Removal_Colab_GPU.ipynb)
 
 PhD research codebase and operational MVP suite implementing **"A Generative Framework for Cloud and Cloud-Shadow Removal in Satellite Imagery"** for 5.8 m ISRO Resourcesat **LISS-IV** imagery (Green, Red, NIR) fused with **Sentinel-1 SAR (VV, VH)**, optional temporal references, and **DEM** topography over North-East India (NER).
 

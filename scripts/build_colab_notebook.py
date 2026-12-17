@@ -75,7 +75,7 @@ print("Dependencies ready.")
 # @title 2. Connect Project Repository (GitHub) OR Enable Standalone Mode
 # Option A: Paste your GitHub repository URL after pushing `b:\\gdp` to GitHub.
 # Option B: Leave REPO_URL = "" to use the self-contained engine embedded right below!
-REPO_URL = ""  # e.g. "https://github.com/<YOUR-USERNAME>/liss4-cloud-removal-phd.git"
+REPO_URL = "https://github.com/KDSL1/liss4-cloud-removal-phd.git"
 
 USE_REPO = False
 if REPO_URL.strip():

@@ -4,12 +4,13 @@
 
 This workspace (`b:\gdp`) is initialized as a local Git repository on branch `main`.
 
-### Option A: Push to an Existing Empty GitHub Repository
-Create an empty repository on GitHub (e.g., `liss4-cloud-removal-phd`), then run:
+### Connected GitHub Repository
+- **GitHub Account:** `KDSL1`
+- **Repository:** `https://github.com/KDSL1/liss4-cloud-removal-phd`
+- **Live Colab GPU Notebook:** `https://colab.research.google.com/github/KDSL1/liss4-cloud-removal-phd/blob/main/notebooks/LISS4_RealTime_Cloud_Removal_Colab_GPU.ipynb`
 
 ```powershell
-git remote add origin https://github.com/<YOUR-USERNAME>/liss4-cloud-removal-phd.git
-git push -u origin main
+git push origin main
 ```
 
 ### Option B: Create & Push via GitHub CLI (`gh`)
